@@ -1,0 +1,9 @@
+# Glacier ignore file.
+#
+# Add one OWNER/REPO glob pattern per line to skip repositories during
+# both backup and extract.
+#
+# Examples:
+# LighghtEeloo/scratch
+# hazelgrove/*
+# */temporary-repo

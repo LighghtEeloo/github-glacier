@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from typing import Any
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_DEST = SCRIPT_DIR / "github-backup"
 DEFAULT_WORKTREE_DEST = SCRIPT_DIR / "github-worktrees"
+DEFAULT_IGNORE_FILE = SCRIPT_DIR / ".glacierignore"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -106,10 +108,17 @@ def parse_backup_args(argv: list[str], prog: str) -> argparse.Namespace:
         action="store_true",
         help="skip fetching Git LFS objects",
     )
+    parser.add_argument(
+        "--ignore-file",
+        type=Path,
+        default=DEFAULT_IGNORE_FILE,
+        help=f"repo ignore file with OWNER/REPO glob patterns (default: {DEFAULT_IGNORE_FILE})",
+    )
     args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
     args.dest = args.dest.expanduser().resolve()
+    args.ignore_file = args.ignore_file.expanduser().resolve()
     args.command = "backup"
     return args
 
@@ -147,11 +156,18 @@ def parse_extract_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="skip fetching and checking out Git LFS objects",
     )
+    parser.add_argument(
+        "--ignore-file",
+        type=Path,
+        default=DEFAULT_IGNORE_FILE,
+        help=f"repo ignore file with OWNER/REPO glob patterns (default: {DEFAULT_IGNORE_FILE})",
+    )
     args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
     args.source = args.source.expanduser().resolve()
     args.dest = args.dest.expanduser().resolve()
+    args.ignore_file = args.ignore_file.expanduser().resolve()
     args.command = "extract"
     return args
 
@@ -203,6 +219,50 @@ def gh_json(cmd: list[str]) -> Any:
         return json.loads(completed.stdout)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"failed to parse JSON from {shlex.join(cmd)}: {exc}") from exc
+
+
+def load_ignore_patterns(ignore_file: Path) -> list[str]:
+    if not ignore_file.exists():
+        return []
+    patterns: list[str] = []
+    for line_number, raw_line in enumerate(ignore_file.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "/" not in line:
+            raise RuntimeError(
+                f"{ignore_file}:{line_number}: patterns must match OWNER/REPO, "
+                "for example LighghtEeloo/scratch or hazelgrove/*"
+            )
+        patterns.append(line)
+    return patterns
+
+
+def is_ignored_repo(name_with_owner: str, patterns: list[str]) -> bool:
+    normalized = name_with_owner.casefold()
+    return any(fnmatchcase(normalized, pattern.casefold()) for pattern in patterns)
+
+
+def filter_ignored_repos(repos: list[Repo], patterns: list[str]) -> tuple[list[Repo], list[str]]:
+    kept: list[Repo] = []
+    ignored: list[str] = []
+    for repo in repos:
+        if is_ignored_repo(repo.name_with_owner, patterns):
+            ignored.append(repo.name_with_owner)
+        else:
+            kept.append(repo)
+    return kept, ignored
+
+
+def filter_ignored_mirrors(repos: list[MirrorRepo], patterns: list[str]) -> tuple[list[MirrorRepo], list[str]]:
+    kept: list[MirrorRepo] = []
+    ignored: list[str] = []
+    for repo in repos:
+        if is_ignored_repo(repo.name_with_owner, patterns):
+            ignored.append(repo.name_with_owner)
+        else:
+            kept.append(repo)
+    return kept, ignored
 
 
 def discover_repositories(include_archived: bool) -> tuple[str, list[str], list[Repo]]:
@@ -547,6 +607,10 @@ def build_manifest(
         "jobs": args.jobs,
         "includeArchived": args.include_archived,
         "skipLfs": args.skip_lfs,
+        "ignoreFile": str(args.ignore_file),
+        "ignorePatterns": [],
+        "ignoredCount": 0,
+        "ignoredRepos": [],
         "authenticatedUser": None,
         "organizations": [],
         "repoCount": 0,
@@ -576,6 +640,10 @@ def build_extract_manifest(
         "dryRun": args.dry_run,
         "jobs": args.jobs,
         "skipLfs": args.skip_lfs,
+        "ignoreFile": str(args.ignore_file),
+        "ignorePatterns": [],
+        "ignoredCount": 0,
+        "ignoredRepos": [],
         "repoCount": 0,
         "successCount": 0,
         "failureCount": 0,
@@ -606,7 +674,9 @@ def run_backup(args: argparse.Namespace) -> int:
 
     try:
         preflight(args.skip_lfs)
+        ignore_patterns = load_ignore_patterns(args.ignore_file)
         login, orgs, repos = discover_repositories(args.include_archived)
+        repos, ignored_repos = filter_ignored_repos(repos, ignore_patterns)
     except Exception as exc:  # noqa: BLE001 - convert setup failures into a clear CLI error.
         manifest["setupError"] = str(exc)
         write_manifest(manifest_path, manifest)
@@ -617,6 +687,9 @@ def run_backup(args: argparse.Namespace) -> int:
 
     manifest["authenticatedUser"] = login
     manifest["organizations"] = orgs
+    manifest["ignorePatterns"] = ignore_patterns
+    manifest["ignoredRepos"] = ignored_repos
+    manifest["ignoredCount"] = len(ignored_repos)
     manifest["repoCount"] = len(repos)
 
     owner_count = 1 + len(orgs)
@@ -626,6 +699,8 @@ def run_backup(args: argparse.Namespace) -> int:
         flush=True,
     )
     print(f"destination: {args.dest}", flush=True)
+    if ignored_repos:
+        print(f"ignored: {len(ignored_repos)} repositories from {args.ignore_file}", flush=True)
     print(f"log: {log_path}", flush=True)
     print(f"manifest: {manifest_path}", flush=True)
 
@@ -683,7 +758,9 @@ def run_extract(args: argparse.Namespace) -> int:
 
     try:
         extract_preflight(args.skip_lfs)
+        ignore_patterns = load_ignore_patterns(args.ignore_file)
         repos = discover_mirrors(args.source)
+        repos, ignored_repos = filter_ignored_mirrors(repos, ignore_patterns)
     except Exception as exc:  # noqa: BLE001 - convert setup failures into a clear CLI error.
         manifest["setupError"] = str(exc)
         write_manifest(manifest_path, manifest)
@@ -692,6 +769,9 @@ def run_extract(args: argparse.Namespace) -> int:
         print(f"manifest: {manifest_path}", file=sys.stderr)
         return 2
 
+    manifest["ignorePatterns"] = ignore_patterns
+    manifest["ignoredRepos"] = ignored_repos
+    manifest["ignoredCount"] = len(ignored_repos)
     manifest["repoCount"] = len(repos)
     mode = "dry run" if args.dry_run else "extract"
     print(
@@ -700,6 +780,8 @@ def run_extract(args: argparse.Namespace) -> int:
     )
     print(f"source: {args.source}", flush=True)
     print(f"destination: {args.dest}", flush=True)
+    if ignored_repos:
+        print(f"ignored: {len(ignored_repos)} repositories from {args.ignore_file}", flush=True)
     print(f"log: {log_path}", flush=True)
     print(f"manifest: {manifest_path}", flush=True)
 

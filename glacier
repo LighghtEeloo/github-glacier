@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Back up all visible GitHub repositories as mirror clones."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import dataclasses
+import datetime as dt
+import json
+import logging
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_DEST = SCRIPT_DIR / "github-backup"
+
+
+@dataclasses.dataclass(frozen=True)
+class Repo:
+    name_with_owner: str
+    owner: str
+    name: str
+    is_archived: bool
+    is_private: bool
+    visibility: str
+    url: str
+
+
+class CommandError(RuntimeError):
+    def __init__(self, cmd: list[str], returncode: int, stdout: str, stderr: str) -> None:
+        self.cmd = cmd
+        self.returncode = returncode
+        self.stdout = stdout.strip()
+        self.stderr = stderr.strip()
+        message = f"{shlex.join(cmd)} exited with {returncode}"
+        details = "\n".join(part for part in (self.stderr, self.stdout) if part)
+        if details:
+            message = f"{message}\n{details}"
+        super().__init__(message)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="glacier",
+        description=(
+            "Back up every GitHub repository visible to the authenticated gh "
+            "account as repeatable mirror clones."
+        ),
+    )
+    parser.add_argument(
+        "--dest",
+        type=Path,
+        default=DEFAULT_DEST,
+        help=f"backup directory (default: {DEFAULT_DEST})",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="discover repositories and print planned work without cloning or updating",
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=2,
+        help="number of repositories to process in parallel (default: 2)",
+    )
+    parser.add_argument(
+        "--include-archived",
+        dest="include_archived",
+        action="store_true",
+        default=True,
+        help="include archived repositories (default)",
+    )
+    parser.add_argument(
+        "--exclude-archived",
+        dest="include_archived",
+        action="store_false",
+        help="skip archived repositories",
+    )
+    parser.add_argument(
+        "--skip-lfs",
+        action="store_true",
+        help="skip fetching Git LFS objects",
+    )
+    args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
+    args.dest = args.dest.expanduser().resolve()
+    return args
+
+
+def run_command(
+    cmd: list[str],
+    *,
+    check: bool = True,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    logging.debug("running: %s", shlex.join(cmd))
+    completed = subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        text=True,
+        capture_output=True,
+    )
+    if completed.stdout:
+        logging.debug("stdout from %s:\n%s", shlex.join(cmd), completed.stdout.rstrip())
+    if completed.stderr:
+        logging.debug("stderr from %s:\n%s", shlex.join(cmd), completed.stderr.rstrip())
+    if check and completed.returncode != 0:
+        raise CommandError(cmd, completed.returncode, completed.stdout, completed.stderr)
+    return completed
+
+
+def require_command(name: str) -> None:
+    if shutil.which(name) is None:
+        raise RuntimeError(f"required command not found on PATH: {name}")
+
+
+def preflight(skip_lfs: bool) -> None:
+    require_command("gh")
+    require_command("git")
+    run_command(["gh", "auth", "status", "-h", "github.com"])
+    if not skip_lfs:
+        run_command(["git", "lfs", "version"])
+
+
+def gh_json(cmd: list[str]) -> Any:
+    completed = run_command(cmd)
+    try:
+        return json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"failed to parse JSON from {shlex.join(cmd)}: {exc}") from exc
+
+
+def discover_repositories(include_archived: bool) -> tuple[str, list[str], list[Repo]]:
+    login = run_command(["gh", "api", "user", "--jq", ".login"]).stdout.strip()
+    if not login:
+        raise RuntimeError("gh did not return an authenticated user login")
+
+    orgs_output = run_command(["gh", "org", "list", "--limit", "10000"]).stdout
+    orgs = [line.strip() for line in orgs_output.splitlines() if line.strip()]
+
+    owners: list[str] = []
+    seen_owners: set[str] = set()
+    for owner in [login, *orgs]:
+        if owner not in seen_owners:
+            owners.append(owner)
+            seen_owners.add(owner)
+
+    repos: list[Repo] = []
+    for owner in owners:
+        raw_repos = gh_json(
+            [
+                "gh",
+                "repo",
+                "list",
+                owner,
+                "--limit",
+                "10000",
+                "--json",
+                "nameWithOwner,isArchived,isPrivate,visibility,url",
+            ]
+        )
+        for raw in raw_repos:
+            name_with_owner = raw["nameWithOwner"]
+            repo_owner, repo_name = name_with_owner.split("/", 1)
+            is_archived = bool(raw.get("isArchived", False))
+            if is_archived and not include_archived:
+                continue
+            repos.append(
+                Repo(
+                    name_with_owner=name_with_owner,
+                    owner=repo_owner,
+                    name=repo_name,
+                    is_archived=is_archived,
+                    is_private=bool(raw.get("isPrivate", False)),
+                    visibility=str(raw.get("visibility", "")),
+                    url=str(raw.get("url", "")),
+                )
+            )
+
+    repos.sort(key=lambda repo: repo.name_with_owner.lower())
+    return login, orgs, repos
+
+
+def repo_path(mirrors_dir: Path, repo: Repo) -> Path:
+    return mirrors_dir / repo.owner / f"{repo.name}.git"
+
+
+def base_result(repo: Repo, path: Path) -> dict[str, Any]:
+    return {
+        "nameWithOwner": repo.name_with_owner,
+        "owner": repo.owner,
+        "name": repo.name,
+        "path": str(path),
+        "visibility": repo.visibility,
+        "isPrivate": repo.is_private,
+        "isArchived": repo.is_archived,
+        "action": None,
+        "gitStatus": None,
+        "lfsStatus": None,
+        "success": False,
+        "errors": [],
+        "durationSeconds": 0.0,
+    }
+
+
+def backup_repo(repo: Repo, mirrors_dir: Path, dry_run: bool, skip_lfs: bool) -> dict[str, Any]:
+    started = time.monotonic()
+    path = repo_path(mirrors_dir, repo)
+    result = base_result(repo, path)
+    result["action"] = "update" if path.exists() else "clone"
+
+    if dry_run:
+        result["gitStatus"] = "planned"
+        result["lfsStatus"] = "skipped-dry-run" if not skip_lfs else "skipped"
+        result["success"] = True
+        result["durationSeconds"] = round(time.monotonic() - started, 3)
+        return result
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            if not path.is_dir():
+                raise RuntimeError(f"mirror path exists but is not a directory: {path}")
+            run_command(["git", "-C", str(path), "remote", "update", "--prune"])
+            result["gitStatus"] = "updated"
+        else:
+            run_command(
+                [
+                    "gh",
+                    "repo",
+                    "clone",
+                    repo.name_with_owner,
+                    str(path),
+                    "--no-upstream",
+                    "--",
+                    "--mirror",
+                ]
+            )
+            result["gitStatus"] = "cloned"
+
+        if skip_lfs:
+            result["lfsStatus"] = "skipped"
+            result["success"] = True
+        else:
+            lfs = run_command(
+                ["git", "-C", str(path), "lfs", "fetch", "--all", "origin"],
+                check=False,
+            )
+            if lfs.returncode == 0:
+                result["lfsStatus"] = "fetched"
+                result["success"] = True
+            else:
+                result["lfsStatus"] = "failed"
+                result["errors"].append(
+                    {
+                        "phase": "lfs",
+                        "command": shlex.join(["git", "-C", str(path), "lfs", "fetch", "--all", "origin"]),
+                        "returncode": lfs.returncode,
+                        "stdout": lfs.stdout.strip(),
+                        "stderr": lfs.stderr.strip(),
+                    }
+                )
+                logging.warning("LFS fetch failed for %s", repo.name_with_owner)
+    except CommandError as exc:
+        result["gitStatus"] = result["gitStatus"] or "failed"
+        result["lfsStatus"] = result["lfsStatus"] or "not-run"
+        result["errors"].append(
+            {
+                "phase": "git",
+                "command": shlex.join(exc.cmd),
+                "returncode": exc.returncode,
+                "stdout": exc.stdout,
+                "stderr": exc.stderr,
+            }
+        )
+        logging.exception("Git backup failed for %s", repo.name_with_owner)
+    except Exception as exc:  # noqa: BLE001 - keep backing up remaining repositories.
+        result["gitStatus"] = result["gitStatus"] or "failed"
+        result["lfsStatus"] = result["lfsStatus"] or "not-run"
+        result["errors"].append({"phase": "git", "message": str(exc)})
+        logging.exception("Backup failed for %s", repo.name_with_owner)
+    finally:
+        result["durationSeconds"] = round(time.monotonic() - started, 3)
+
+    return result
+
+
+def configure_logging(log_path: Path) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[logging.FileHandler(log_path, encoding="utf-8")],
+    )
+
+
+def write_manifest(path: Path, manifest: dict[str, Any]) -> None:
+    tmp_path = path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def print_repo_progress(done: int, total: int, result: dict[str, Any]) -> None:
+    status = "ok" if result["success"] else "failed"
+    lfs = result["lfsStatus"] or "not-run"
+    print(
+        f"[{done}/{total}] {status}: {result['nameWithOwner']} "
+        f"({result['action']}, git={result['gitStatus']}, lfs={lfs})",
+        flush=True,
+    )
+
+
+def build_manifest(
+    *,
+    args: argparse.Namespace,
+    timestamp: str,
+    mirrors_dir: Path,
+    manifest_path: Path,
+    log_path: Path,
+) -> dict[str, Any]:
+    return {
+        "generatedAt": dt.datetime.now(dt.UTC).isoformat(),
+        "timestamp": timestamp,
+        "destination": str(args.dest),
+        "mirrorsDir": str(mirrors_dir),
+        "manifestPath": str(manifest_path),
+        "logPath": str(log_path),
+        "dryRun": args.dry_run,
+        "jobs": args.jobs,
+        "includeArchived": args.include_archived,
+        "skipLfs": args.skip_lfs,
+        "authenticatedUser": None,
+        "organizations": [],
+        "repoCount": 0,
+        "successCount": 0,
+        "failureCount": 0,
+        "success": False,
+        "results": [],
+    }
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    mirrors_dir = args.dest / "mirrors"
+    manifests_dir = args.dest / "manifests"
+    logs_dir = args.dest / "logs"
+    manifest_path = manifests_dir / f"{timestamp}.json"
+    log_path = logs_dir / f"{timestamp}.log"
+
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    configure_logging(log_path)
+
+    manifest = build_manifest(
+        args=args,
+        timestamp=timestamp,
+        mirrors_dir=mirrors_dir,
+        manifest_path=manifest_path,
+        log_path=log_path,
+    )
+
+    try:
+        preflight(args.skip_lfs)
+        login, orgs, repos = discover_repositories(args.include_archived)
+    except Exception as exc:  # noqa: BLE001 - convert setup failures into a clear CLI error.
+        manifest["setupError"] = str(exc)
+        write_manifest(manifest_path, manifest)
+        print(f"glacier: setup failed: {exc}", file=sys.stderr)
+        print(f"log: {log_path}", file=sys.stderr)
+        print(f"manifest: {manifest_path}", file=sys.stderr)
+        return 2
+
+    manifest["authenticatedUser"] = login
+    manifest["organizations"] = orgs
+    manifest["repoCount"] = len(repos)
+
+    owner_count = 1 + len(orgs)
+    mode = "dry run" if args.dry_run else "backup"
+    print(
+        f"glacier {mode}: found {len(repos)} repositories across {owner_count} owners",
+        flush=True,
+    )
+    print(f"destination: {args.dest}", flush=True)
+    print(f"log: {log_path}", flush=True)
+    print(f"manifest: {manifest_path}", flush=True)
+
+    results: list[dict[str, Any]] = []
+    total = len(repos)
+    if total:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as executor:
+            future_to_repo = {
+                executor.submit(backup_repo, repo, mirrors_dir, args.dry_run, args.skip_lfs): repo
+                for repo in repos
+            }
+            for done, future in enumerate(concurrent.futures.as_completed(future_to_repo), start=1):
+                result = future.result()
+                results.append(result)
+                print_repo_progress(done, total, result)
+
+    results.sort(key=lambda item: item["nameWithOwner"].lower())
+    manifest["results"] = results
+    manifest["successCount"] = sum(1 for result in results if result["success"])
+    manifest["failureCount"] = total - manifest["successCount"]
+    manifest["success"] = manifest["failureCount"] == 0
+    write_manifest(manifest_path, manifest)
+
+    if args.dry_run:
+        print("dry run complete; no repositories were cloned or updated", flush=True)
+    else:
+        print(
+            f"backup complete: {manifest['successCount']} succeeded, "
+            f"{manifest['failureCount']} failed",
+            flush=True,
+        )
+
+    return 0 if manifest["success"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -1,4 +1,5 @@
 .DS_Store
 /target
 /github-backup/
+/github-worktrees/
 /__pycache__/

@@ -20,6 +20,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_DEST = SCRIPT_DIR / "github-backup"
+DEFAULT_WORKTREE_DEST = SCRIPT_DIR / "github-worktrees"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -31,6 +32,14 @@ class Repo:
     is_private: bool
     visibility: str
     url: str
+
+
+@dataclasses.dataclass(frozen=True)
+class MirrorRepo:
+    name_with_owner: str
+    owner: str
+    name: str
+    mirror_path: Path
 
 
 class CommandError(RuntimeError):
@@ -47,8 +56,16 @@ class CommandError(RuntimeError):
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
+    if argv and argv[0] == "extract":
+        return parse_extract_args(argv[1:])
+    if argv and argv[0] == "backup":
+        return parse_backup_args(argv[1:], "glacier backup")
+    return parse_backup_args(argv, "glacier")
+
+
+def parse_backup_args(argv: list[str], prog: str) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="glacier",
+        prog=prog,
         description=(
             "Back up every GitHub repository visible to the authenticated gh "
             "account as repeatable mirror clones."
@@ -93,6 +110,49 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
     args.dest = args.dest.expanduser().resolve()
+    args.command = "backup"
+    return args
+
+
+def parse_extract_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="glacier extract",
+        description="Materialize editable working directories from Glacier mirror backups.",
+    )
+    parser.add_argument(
+        "--source",
+        type=Path,
+        default=DEFAULT_DEST,
+        help=f"backup directory containing mirrors/ (default: {DEFAULT_DEST})",
+    )
+    parser.add_argument(
+        "--dest",
+        type=Path,
+        default=DEFAULT_WORKTREE_DEST,
+        help=f"editable worktree directory (default: {DEFAULT_WORKTREE_DEST})",
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=2,
+        help="number of repositories to process in parallel (default: 2)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="discover mirrors and print planned work without cloning or updating",
+    )
+    parser.add_argument(
+        "--skip-lfs",
+        action="store_true",
+        help="skip fetching and checking out Git LFS objects",
+    )
+    args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
+    args.source = args.source.expanduser().resolve()
+    args.dest = args.dest.expanduser().resolve()
+    args.command = "extract"
     return args
 
 
@@ -127,6 +187,12 @@ def preflight(skip_lfs: bool) -> None:
     require_command("gh")
     require_command("git")
     run_command(["gh", "auth", "status", "-h", "github.com"])
+    if not skip_lfs:
+        run_command(["git", "lfs", "version"])
+
+
+def extract_preflight(skip_lfs: bool) -> None:
+    require_command("git")
     if not skip_lfs:
         run_command(["git", "lfs", "version"])
 
@@ -294,6 +360,150 @@ def backup_repo(repo: Repo, mirrors_dir: Path, dry_run: bool, skip_lfs: bool) ->
     return result
 
 
+def discover_mirrors(source: Path) -> list[MirrorRepo]:
+    mirrors_dir = source / "mirrors"
+    if not mirrors_dir.is_dir():
+        raise RuntimeError(f"mirror directory does not exist: {mirrors_dir}")
+
+    mirrors: list[MirrorRepo] = []
+    for owner_dir in sorted(mirrors_dir.iterdir(), key=lambda path: path.name.lower()):
+        if not owner_dir.is_dir():
+            continue
+        for mirror_path in sorted(owner_dir.iterdir(), key=lambda path: path.name.lower()):
+            if not mirror_path.is_dir() or not mirror_path.name.endswith(".git"):
+                continue
+            name = mirror_path.name.removesuffix(".git")
+            mirrors.append(
+                MirrorRepo(
+                    name_with_owner=f"{owner_dir.name}/{name}",
+                    owner=owner_dir.name,
+                    name=name,
+                    mirror_path=mirror_path,
+                )
+            )
+
+    return mirrors
+
+
+def worktree_path(worktrees_dir: Path, repo: MirrorRepo) -> Path:
+    return worktrees_dir / repo.owner / repo.name
+
+
+def extract_base_result(repo: MirrorRepo, path: Path) -> dict[str, Any]:
+    return {
+        "nameWithOwner": repo.name_with_owner,
+        "owner": repo.owner,
+        "name": repo.name,
+        "mirrorPath": str(repo.mirror_path),
+        "path": str(path),
+        "action": None,
+        "gitStatus": None,
+        "lfsStatus": None,
+        "success": False,
+        "errors": [],
+        "durationSeconds": 0.0,
+    }
+
+
+def append_command_error(result: dict[str, Any], phase: str, exc: CommandError) -> None:
+    result["errors"].append(
+        {
+            "phase": phase,
+            "command": shlex.join(exc.cmd),
+            "returncode": exc.returncode,
+            "stdout": exc.stdout,
+            "stderr": exc.stderr,
+        }
+    )
+
+
+def append_completed_error(
+    result: dict[str, Any],
+    phase: str,
+    cmd: list[str],
+    completed: subprocess.CompletedProcess[str],
+) -> None:
+    result["errors"].append(
+        {
+            "phase": phase,
+            "command": shlex.join(cmd),
+            "returncode": completed.returncode,
+            "stdout": completed.stdout.strip(),
+            "stderr": completed.stderr.strip(),
+        }
+    )
+
+
+def worktree_has_local_changes(path: Path) -> bool:
+    status = run_command(["git", "-C", str(path), "status", "--porcelain"])
+    return bool(status.stdout.strip())
+
+
+def extract_repo(repo: MirrorRepo, worktrees_dir: Path, dry_run: bool, skip_lfs: bool) -> dict[str, Any]:
+    started = time.monotonic()
+    path = worktree_path(worktrees_dir, repo)
+    result = extract_base_result(repo, path)
+    result["action"] = "update" if path.exists() else "clone"
+
+    if dry_run:
+        result["gitStatus"] = "planned"
+        result["lfsStatus"] = "skipped-dry-run" if not skip_lfs else "skipped"
+        result["success"] = True
+        result["durationSeconds"] = round(time.monotonic() - started, 3)
+        return result
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            if not path.is_dir() or not (path / ".git").exists():
+                raise RuntimeError(f"worktree path exists but is not a Git checkout: {path}")
+            run_command(["git", "-C", str(path), "fetch", "--all", "--tags", "--prune"])
+            result["gitStatus"] = "updated"
+            dirty = worktree_has_local_changes(path)
+        else:
+            run_command(["git", "clone", str(repo.mirror_path), str(path)])
+            result["gitStatus"] = "cloned"
+            dirty = False
+
+        if skip_lfs:
+            result["lfsStatus"] = "skipped"
+            result["success"] = True
+        else:
+            fetch_cmd = ["git", "-C", str(path), "lfs", "fetch", "--all", "origin"]
+            lfs_fetch = run_command(fetch_cmd, check=False)
+            if lfs_fetch.returncode != 0:
+                result["lfsStatus"] = "failed"
+                append_completed_error(result, "lfs-fetch", fetch_cmd, lfs_fetch)
+                logging.warning("LFS fetch failed for %s", repo.name_with_owner)
+            elif dirty:
+                result["lfsStatus"] = "fetched-checkout-skipped-dirty"
+                result["success"] = True
+            else:
+                checkout_cmd = ["git", "-C", str(path), "lfs", "checkout"]
+                lfs_checkout = run_command(checkout_cmd, check=False)
+                if lfs_checkout.returncode == 0:
+                    result["lfsStatus"] = "fetched-checked-out"
+                    result["success"] = True
+                else:
+                    result["lfsStatus"] = "failed"
+                    append_completed_error(result, "lfs-checkout", checkout_cmd, lfs_checkout)
+                    logging.warning("LFS checkout failed for %s", repo.name_with_owner)
+    except CommandError as exc:
+        result["gitStatus"] = result["gitStatus"] or "failed"
+        result["lfsStatus"] = result["lfsStatus"] or "not-run"
+        append_command_error(result, "git", exc)
+        logging.exception("Extract failed for %s", repo.name_with_owner)
+    except Exception as exc:  # noqa: BLE001 - keep extracting remaining repositories.
+        result["gitStatus"] = result["gitStatus"] or "failed"
+        result["lfsStatus"] = result["lfsStatus"] or "not-run"
+        result["errors"].append({"phase": "git", "message": str(exc)})
+        logging.exception("Extract failed for %s", repo.name_with_owner)
+    finally:
+        result["durationSeconds"] = round(time.monotonic() - started, 3)
+
+    return result
+
+
 def configure_logging(log_path: Path) -> None:
     logging.basicConfig(
         level=logging.DEBUG,
@@ -347,8 +557,34 @@ def build_manifest(
     }
 
 
-def main(argv: list[str]) -> int:
-    args = parse_args(argv)
+def build_extract_manifest(
+    *,
+    args: argparse.Namespace,
+    timestamp: str,
+    mirrors_dir: Path,
+    manifest_path: Path,
+    log_path: Path,
+) -> dict[str, Any]:
+    return {
+        "generatedAt": dt.datetime.now(dt.UTC).isoformat(),
+        "timestamp": timestamp,
+        "source": str(args.source),
+        "destination": str(args.dest),
+        "mirrorsDir": str(mirrors_dir),
+        "manifestPath": str(manifest_path),
+        "logPath": str(log_path),
+        "dryRun": args.dry_run,
+        "jobs": args.jobs,
+        "skipLfs": args.skip_lfs,
+        "repoCount": 0,
+        "successCount": 0,
+        "failureCount": 0,
+        "success": False,
+        "results": [],
+    }
+
+
+def run_backup(args: argparse.Namespace) -> int:
     timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     mirrors_dir = args.dest / "mirrors"
     manifests_dir = args.dest / "manifests"
@@ -423,6 +659,87 @@ def main(argv: list[str]) -> int:
         )
 
     return 0 if manifest["success"] else 1
+
+
+def run_extract(args: argparse.Namespace) -> int:
+    timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    mirrors_dir = args.source / "mirrors"
+    manifests_dir = args.source / "manifests"
+    logs_dir = args.source / "logs"
+    manifest_path = manifests_dir / f"{timestamp}-extract.json"
+    log_path = logs_dir / f"{timestamp}-extract.log"
+
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    configure_logging(log_path)
+
+    manifest = build_extract_manifest(
+        args=args,
+        timestamp=timestamp,
+        mirrors_dir=mirrors_dir,
+        manifest_path=manifest_path,
+        log_path=log_path,
+    )
+
+    try:
+        extract_preflight(args.skip_lfs)
+        repos = discover_mirrors(args.source)
+    except Exception as exc:  # noqa: BLE001 - convert setup failures into a clear CLI error.
+        manifest["setupError"] = str(exc)
+        write_manifest(manifest_path, manifest)
+        print(f"glacier extract: setup failed: {exc}", file=sys.stderr)
+        print(f"log: {log_path}", file=sys.stderr)
+        print(f"manifest: {manifest_path}", file=sys.stderr)
+        return 2
+
+    manifest["repoCount"] = len(repos)
+    mode = "dry run" if args.dry_run else "extract"
+    print(
+        f"glacier {mode}: found {len(repos)} mirror repositories",
+        flush=True,
+    )
+    print(f"source: {args.source}", flush=True)
+    print(f"destination: {args.dest}", flush=True)
+    print(f"log: {log_path}", flush=True)
+    print(f"manifest: {manifest_path}", flush=True)
+
+    results: list[dict[str, Any]] = []
+    total = len(repos)
+    if total:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as executor:
+            future_to_repo = {
+                executor.submit(extract_repo, repo, args.dest, args.dry_run, args.skip_lfs): repo
+                for repo in repos
+            }
+            for done, future in enumerate(concurrent.futures.as_completed(future_to_repo), start=1):
+                result = future.result()
+                results.append(result)
+                print_repo_progress(done, total, result)
+
+    results.sort(key=lambda item: item["nameWithOwner"].lower())
+    manifest["results"] = results
+    manifest["successCount"] = sum(1 for result in results if result["success"])
+    manifest["failureCount"] = total - manifest["successCount"]
+    manifest["success"] = manifest["failureCount"] == 0
+    write_manifest(manifest_path, manifest)
+
+    if args.dry_run:
+        print("extract dry run complete; no repositories were cloned or updated", flush=True)
+    else:
+        print(
+            f"extract complete: {manifest['successCount']} succeeded, "
+            f"{manifest['failureCount']} failed",
+            flush=True,
+        )
+
+    return 0 if manifest["success"] else 1
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    if args.command == "extract":
+        return run_extract(args)
+    return run_backup(args)
 
 
 if __name__ == "__main__":
